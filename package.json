@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-remover",
-  "version": "1.4.0",
-  "description": "在会话菜单里删除一个对话，并按需带走它产出的文件、会话期间变更的文件、子代理对话与附件，也可以只删文件留下对话；读过的文件只列出、不删除。同一份内容只出现一次，对话框分区折叠一屏看全，删除先进回收站，可整组/单文件/批量恢复并回到原工作区。· Delete a conversation together with what it produced, keep the conversation and delete only its files, and restore either from a restorable recycle bin. Files it merely read are listed, never deleted.",
+  "version": "1.6.0",
+  "description": "在会话菜单里删除一个对话，并按需带走它产出的文件、文件夹、会话期间变更的文件、子代理对话与附件；对话框分「详细」与「简洁」两种视图，简洁视图用 4 个删除范围挡位一键选择，两种视图共享同一份选择。同一份内容只出现一次，删除先进回收站，可整组/单文件/批量恢复并回到原工作区；读过的文件只列出、不删除。· Delete a conversation together with what it produced, pick a deletion scope preset instead of ticking every file, keep the conversation and delete only its files, and restore either from a restorable recycle bin. Files it merely read are listed, never deleted.",
   "icon": "./icon.svg",
   "type": "module",
   "main": "lib/index.js",
@@ -26,12 +26,15 @@
     "assets"
   ],
   "scripts": {
-    "verify": "node verify/verify-host.mjs",
+    "verify": "node verify/run-all.mjs",
+    "verify:live": "node verify/run-all.mjs --live",
+    "verify:host": "node verify/verify-host.mjs",
     "verify:client": "node verify/verify-client.cjs",
     "verify:render": "node verify/verify-render.mjs",
     "verify:routes": "node verify/verify-routes-120.mjs",
     "verify:runtime": "node verify/verify-runtime.mjs",
-    "verify:scan": "node verify/verify-scan.mjs"
+    "verify:scan": "node verify/verify-scan.mjs",
+    "verify:structure": "node verify/verify-structure.mjs"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",

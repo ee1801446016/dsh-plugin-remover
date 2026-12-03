@@ -256,6 +256,22 @@ async function main() {
   check('the served bundle names the store copy in the file details', bundle.body.includes('detail.mirror'))
   check('the served bundle lists refused rows with their reason', bundle.body.includes('refusedList'))
   check('the served bundle reports the copies it took', bundle.body.includes('done.mirrors'))
+  // 1.5.0: whole-folder deletion. The section, the row component, and the request
+  // field all have to reach the browser, or a Host that supports folders would
+  // look like a Host that found none.
+  check('the served bundle has the folder section', bundle.body.includes('section.folders'))
+  check('the served bundle renders folder rows', bundle.body.includes('folders.files'))
+  check('the served bundle warns about unlisted folder files', bundle.body.includes('folders.extra'))
+  check('the served bundle sends folder ids', bundle.body.includes('folderIds'))
+  check('the served bundle offers the empty-project-directory switch',
+    bundle.body.includes('record.emptyParents'))
+  check('the served bundle reports folders in the result', bundle.body.includes('done.folders'))
+  // 1.6.0: the delete dialog's two views. Both the switch and the four presets
+  // have to reach the browser, or the setting would toggle a view nobody can see.
+  check('the served bundle has the view switch', bundle.body.includes('view.detailed') && bundle.body.includes('view.simple'))
+  check('the served bundle carries the scope presets', bundle.body.includes('gear.1.name') && bundle.body.includes('gear.4.name'))
+  check('the served bundle reads the saved view preference', bundle.body.includes('dialogMode'))
+  check('the served bundle reads the saved preset', bundle.body.includes('dialogGear'))
 
   console.log('# routes')
   const trash = await post('/trash/list', {})

@@ -8,11 +8,15 @@
 //
 // The fixture is derived from that real log: same event timing and tool shapes,
 // with paths replaced by <WORKSPACE>/<HOME>. Offline; no DSH and no network.
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { internals } from '../lib/index.js'
+import harnessModule from './harness.cjs'
+
+const harness = harnessModule.create({ verbose: true })
+const { check, equal, group } = harness
 
 const {
   CHANGED_MAX_FILES,
@@ -23,28 +27,6 @@ const {
   scanChangedInWindow,
   selectionOf,
 } = internals
-
-let passed = 0
-const failures = []
-
-function check(label, condition, detail) {
-  if (condition) {
-    passed += 1
-    console.log(`  ok   ${label}`)
-  } else {
-    failures.push(`${label}${detail === undefined ? '' : ` — ${detail}`}`)
-    console.log(`  FAIL ${label}${detail === undefined ? '' : ` — ${detail}`}`)
-  }
-}
-
-function equal(label, actual, expected) {
-  check(label, actual === expected, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
-}
-
-async function group(label, fn) {
-  console.log(`\n# ${label}`)
-  return fn()
-}
 
 // ---------------------------------------------------------------- fixture
 
@@ -321,15 +303,43 @@ await group('attachments carry their names', async () => {
   equal('no attachment is counted twice', into.size, ids.length)
 })
 
+// ---------------------------------------------------------------- folders
+
+await group('folders are derived from the files the plan trusts', async () => {
+  const root = realpathSync(WORKSPACE)
+  const one = join(root, 'nested', 'a', 'one.txt')
+  const two = join(root, 'nested', 'a', 'deep', 'two.txt')
+  const extra = join(root, 'nested', 'a', 'deep', 'extra.txt')
+  for (const path of [one, two, extra]) {
+    mkdirSync(join(path, '..'), { recursive: true })
+    writeFileSync(path, 'x', 'utf8')
+  }
+  const rows = await internals.collectFolderRows(
+    [
+      { id: 'a000000000001', path: one },
+      { id: 'a000000000002', path: two },
+    ],
+    [root],
+    HOME,
+  )
+  const a = rows.items.find(row => row.relative === join('nested', 'a'))
+  const deep = rows.items.find(row => row.relative === join('nested', 'a', 'deep'))
+  check('a folder holding a trusted file is listed', a !== undefined)
+  check('its subfolder is listed too', deep !== undefined)
+  equal('the working directory itself is never a row',
+    rows.items.some(row => row.path === root), false)
+  equal('the real file count includes the unlisted file', a?.files, 3)
+  equal('the listed count only covers the trusted files', a?.listed, 2)
+  equal('the subfolder counts both of its files', deep?.files, 2)
+  equal('the subfolder lists one', deep?.listed, 1)
+  check('the row id is a folder id', /^f[0-9a-f]{12}$/.test(a?.id ?? ''))
+  check('the row carries its bytes', typeof a?.bytes === 'number' && a.bytes > 0)
+  equal('a plain folder is deletable', a?.deletable, true)
+})
+
 // ---------------------------------------------------------------- verdict
 
 rmSync(WORKSPACE, { recursive: true, force: true })
 rmSync(HOME, { recursive: true, force: true })
 
-console.log('')
-if (failures.length > 0) {
-  console.log(`${String(passed)}/${String(passed + failures.length)} checks passed, ${String(failures.length)} failed:`)
-  for (const failure of failures) console.log(`  - ${failure}`)
-  process.exit(1)
-}
-console.log(`${String(passed)}/${String(passed)} checks passed`)
+harness.report()

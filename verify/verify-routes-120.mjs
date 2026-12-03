@@ -20,6 +20,7 @@ import { mkdir, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
+import { createRequire } from 'node:module'
 
 const ROOT = mkdtempSync(join(tmpdir(), 'dsh-remover-routes-'))
 const HOME = join(ROOT, 'home')
@@ -190,20 +191,9 @@ const ctx = {
 const { apply } = await import('../lib/index.js')
 apply(ctx)
 
-let checks = 0
-let failures = 0
-function check(label, condition, detail) {
-  checks += 1
-  if (condition) {
-    console.log(`  ok   ${label}`)
-    return
-  }
-  failures += 1
-  console.log(`  FAIL ${label}${detail === undefined ? '' : ` 鈥?${detail}`}`)
-}
-function equal(label, actual, expected) {
-  check(label, actual === expected, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
-}
+const require = createRequire(import.meta.url)
+const harness = require('./harness.cjs').create({ verbose: true })
+const { check, equal } = harness
 
 /** Drive one registered route and return its parsed JSON body. */
 async function post(path, body) {
@@ -481,6 +471,49 @@ try {
     rmSync(producedOutside, { force: true })
   }
 
+  console.log('# a whole folder can be deleted and restored through the routes')
+  {
+    const folderRoot = join(ROOT, 'route-folder-root')
+    const made = join(folderRoot, 'bundle', 'made.txt')
+    const extra = join(folderRoot, 'bundle', 'extra.bin')
+    mkdirSync(dirname(made), { recursive: true })
+    writeFileSync(made, 'made\n', 'utf8')
+    writeFileSync(extra, 'extra\n', 'utf8')
+    const sid = 'session-folder-route-0008'
+    const dir = join(HOME, 'sessions', PROJECT, sid)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'session.v4.jsonl.zstd'), Buffer.concat([
+      zstdCompressSync(Buffer.from(`${JSON.stringify({ type: 'session', version: 4, id: sid, cwd: folderRoot })}\n`, 'utf8')),
+      zstdCompressSync(Buffer.from(`${JSON.stringify({ type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } })}\n`, 'utf8')),
+    ]))
+    headers[sid] = { version: 4, id: sid, createdAt: 1, cwd: folderRoot }
+    events[sid] = [call('write', made)]
+    makeWorkspace(realpathSync(folderRoot), 'folder-root')
+
+    const scan = await post('/scan', { sessionId: sid })
+    equal('the scan answers', scan.status, 200)
+    const row = (scan.payload.folders?.items ?? []).find(item => item.relative === 'bundle')
+    check('the scan lists the folder through the route', row !== undefined)
+    equal('the folder counts the file the plan never named', row?.files, 2)
+    equal('the folder counts only the files the plan knows', row?.listed, 1)
+
+    const purge = await post('/purge', {
+      sessionId: sid,
+      include: { record: true, cache: true, children: false, attachments: false, emptyParents: true },
+      artifactIds: [],
+      folderIds: [row.id],
+    })
+    equal('the purge answers', purge.status, 200)
+    equal('the folder is reported as removed', purge.payload.removed.folders.length, 1)
+    check('the whole folder is gone', !existsSync(join(folderRoot, 'bundle')))
+    check('the file the plan never listed went with it', !existsSync(extra))
+
+    const restore = await post('/trash/restore', { groupKey: purge.payload.trash.groupKey })
+    equal('the restore answers', restore.status, 200)
+    check('the folder is back at its original path', existsSync(made))
+    check('the unlisted file is back too', existsSync(extra))
+  }
+
   console.log('# a stale selection is refused instead of reported as done')
   {
     // The dialog scanned, the file was removed by something else, then the user
@@ -509,5 +542,4 @@ try {
   rmSync(ROOT, { recursive: true, force: true })
 }
 
-console.log(`\n${String(checks - failures)}/${String(checks)} checks passed`)
-if (failures > 0) process.exitCode = 1
+harness.report()

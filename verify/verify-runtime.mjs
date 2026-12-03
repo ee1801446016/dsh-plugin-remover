@@ -13,17 +13,10 @@
 // payloads both versions return. That is precisely what crashed.
 import { readFileSync } from 'node:fs'
 
-let passed = 0
-const failures = []
-const check = (label, condition, detail) => {
-  if (condition) {
-    passed += 1
-    console.log(`  ok   ${label}`)
-  } else {
-    failures.push(`${label}${detail === undefined ? '' : ` — ${detail}`}`)
-    console.log(`  FAIL ${label}${detail === undefined ? '' : ` — ${detail}`}`)
-  }
-}
+import harnessModule from './harness.cjs'
+
+const harness = harnessModule.create({ verbose: true })
+const { check } = harness
 
 const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 
@@ -135,10 +128,4 @@ console.log('\n# the crash-prone read is gone from the bundle')
   check('the old null-only guard is not in a .start path', oldPattern.test(source) === false)
 }
 
-console.log('')
-if (failures.length > 0) {
-  console.log(`${String(passed)}/${String(passed + failures.length)} checks passed, ${String(failures.length)} failed:`)
-  for (const f of failures) console.log(`  - ${f}`)
-  process.exit(1)
-}
-console.log(`${String(passed)}/${String(passed)} checks passed`)
+harness.report()

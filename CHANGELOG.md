@@ -2,6 +2,109 @@
 
 All notable changes to this plugin.
 
+## 1.6.0 — 2026-12-03
+
+The delete dialog gains a second view that picks a deletion scope in one click,
+and the two 3,600-line halves are split into focused modules with a measurable
+scan speed-up.
+
+### Added
+
+- **A detailed view and a simple view for the delete dialog.** Detailed is the
+  existing item-by-item dialog and stays the default. Simple replaces the six
+  file lists with four deletion-scope presets: conversation only, conversation
+  plus produced files and their folders, everything, and files only (keeping the
+  conversation). A preset writes the same selection state the checkboxes write,
+  so the request is identical in shape, the Host still re-validates every id, and
+  switching views never changes what will be deleted.
+- Each preset card states what it would take — conversation items, subagents,
+  files, folders with their unlisted-file count, attachments, and total bytes —
+  and warns when it would take files the plan never listed.
+- Two stored preferences on the plugin page: the dialog's default view and the
+  default preset. Both are patches over the existing settings document, so an
+  unknown value from a future version falls back instead of failing a scan.
+- `verify/harness.cjs` (one assertion harness for all suites), `verify/run-all.mjs`
+  (`npm run verify`), and `verify/verify-structure.mjs` (module layout, no import
+  cycles, the frozen `internals` contract, one-bundle and one-submit-path rules).
+
+### Changed
+
+- **The Host half is 16 modules instead of one 3,673-line file**, and the browser
+  half is layered internally into messages, primitives, row components, one shared
+  file-group renderer, and per-screen components. The `internals` test contract is
+  unchanged: same 62 keys, byte for byte.
+- **The two language dictionaries are one table.** Every message is a single line
+  carrying `[中文, English]`, so a key cannot exist in only one language; the two
+  flat dictionaries the locale service takes are derived from it at startup.
+- **The scan memoizes directory walks.** `directoryStats` and `directoryBytes`
+  cache by folded real path, so a project tree is measured once per scan instead
+  of once per folder row that mentions it. On a real session with 123 folder rows
+  the folder measurement dropped from 1.52s to 0.65s.
+- `samePath` now reuses `foldPath`; `blockedRoots` is computed once per process;
+  user-visible refusal reasons live in one table.
+
+### Fixed
+
+- **The module split dropped four imports, and every dialog failed with `join is
+  not defined`.** `home.js` and `routes.js` called `join()` with no `node:path`
+  import, so `resolveHome()`'s fallback branch threw and `/scan` answered 400 for
+  every conversation. Two more came out of the same sweep: `purge.js` used
+  `projectionCacheFile` and `routes.js` used `rm`, `trashGroups`, and
+  `writeManifest` — all reached only on paths the offline suites set DSH_HOME to
+  skip. `verify/verify-structure.mjs` now scans every module for a call to a name
+  it never declared or imported, which is what caught the last three.
+- The previous view's `viewModeRef` write, an undefined variable in the simple
+  view's "details" path, and a duplicated message key that the new message-table
+  checks caught before release.
+
+### Verification
+
+- `verify/host` 379, `verify/client` 209, `verify/render` 129, `verify/routes` 83,
+  `verify/runtime` 27, `verify/scan` 82, `verify/structure` 50 — 959 offline
+  checks, plus `verify/served` 79 against a live instance.
+
+## 1.5.0 — 2026-12-03
+
+Deleting a conversation can now remove whole folders, not just individual files,
+and an emptied session-storage project directory is cleaned up with its last
+conversation.
+
+### Added
+
+- **A folder section in the delete dialog.** Every folder that held a produced or
+  changed file inside the working directory is listed as its own row, with its
+  files nested underneath. Ticking the folder moves the whole subtree — including
+  files the plan never listed — into the recycle bin; ticking only a file inside
+  it deletes exactly that file and leaves the folder. A row reports the real file
+  count and bytes, marks how many of its files are unlisted, and the confirm
+  button changes wording when a tick would take one.
+- **Empty session project directories.** After a conversation deletion, a
+  `sessions/<project>/` directory that no longer holds any conversation is
+  removed (switchable in the conversation-files section, on by default). A
+  restore recreates it automatically.
+- Folder ids are `f` plus 12 hex digits and are re-derived by the Host on purge,
+  so a stale or tampered request cannot address a directory the conversation
+  never produced.
+- Empty folders created during the conversation's time window are listed too:
+  they contain nothing, so removing one loses no data.
+
+### Safety
+
+- Whole-folder deletion is offered only for strict descendants of a recorded
+  working directory; the working directory itself is never a row, and produced
+  files outside the working directory stay single-file rows.
+- A folder containing a symbolic link or junction, or holding more than 5000
+  entries, is refused with a stated reason: a cross-volume copy follows links,
+  which this plugin cannot make reversible.
+- A file already covered by a ticked folder is dropped from the file list, so one
+  path can never be moved twice and one click cannot produce a phantom error.
+- Restoring a folder item recreates the whole tree at its original path.
+
+### Changed
+
+- `verify/host` 369, `verify/client` 203, `verify/render` 78, `verify/routes` 83,
+  `verify/runtime` 27, `verify/scan` 82 — 842 offline checks plus 75 live.
+
 ## 1.4.0 — 2026-11-19
 
 Files a conversation only *read* become a list, not a selection: they are shown

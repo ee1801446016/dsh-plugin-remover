@@ -32,22 +32,8 @@ const path = require('node:path')
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'client.js'), 'utf8')
 
-let failures = 0
-let checks = 0
-
-function check(label, condition, detail) {
-  checks += 1
-  if (condition) {
-    console.log(`  ok   ${label}`)
-    return
-  }
-  failures += 1
-  console.log(`  FAIL ${label}${detail === undefined ? '' : ` — ${detail}`}`)
-}
-
-function equal(label, actual, expected) {
-  check(label, actual === expected, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
-}
+const harness = require('./harness.cjs').create({ verbose: true })
+const { check, equal } = harness
 
 /** The React surfaces the factory touches. */
 const React = {
@@ -185,7 +171,10 @@ check('the hidden panel keeps its overlay entry', byId.has('remover-hidden-dialo
 console.log('# confirmation policy')
 // Moving a conversation into the recycle bin is reversible, so the normal path
 // must NOT ask for an acknowledgement. Only the three irreversible paths do.
-const dialogSlice = source.slice(source.indexOf('function PurgeForm('), source.indexOf('function TrashDialog('))
+// The delete dialog spans its helpers (result page, overflow card) and the form
+// itself; slicing from the first helper keeps every assertion below honest about
+// which screen actually renders a control.
+const dialogSlice = source.slice(source.indexOf('function PurgeDoneBody('), source.indexOf('function TrashDialog('))
 check('the reversible delete button has no acknowledgement guard',
   !dialogSlice.includes('disabled: busy || acknowledged !== true || plan === null'))
 check('the reversible delete button is disabled only for busy or unscanned state',
@@ -331,15 +320,19 @@ console.log('# files outside the working directory')
 // read-only section instead, whichever directory it sat in.
 check('the outside section exists', source.includes("t('section.outside')"))
 check('the outside section states the risk', source.includes("t('outside.warning')"))
-check('the outside rows are their own list', source.includes("className: `${STYLE_ID}-list`") && source.includes("key: 'outside-list'"))
+// The four file groups share one component now, so the assertions have to point
+// at that component rather than at four hand-written copies of it.
+check('the file groups share one renderer', source.includes('function FileSection({'))
+check('the shared renderer puts rows in their own scrollable list',
+  source.includes('className: `${STYLE_ID}-list`') && source.includes('key: `${id}-list`'))
 check('an outside row is ticked individually',
-  source.includes('onToggle: () => { toggleIn(setOutsideIds, outsideIds, row.id) }'))
+  source.includes('onToggle: row => { toggleIn(setOutsideIds, outsideIds, row.id) }'))
 check('the outside section holds produced files only',
   source.includes('const outside = artifactsOutside'))
 check('outside ids join artifactIds, the one namespace they belong to',
   source.includes('artifactIds: [...(artifactIds ?? []), ...outsideIds],'))
 check('the outside section is part of expand-all',
-  source.includes("expandAll(['record', 'children', 'artifacts', 'referenced', 'outside', 'changed', 'attachments'])"))
+  source.includes("expandAll(['record', 'children', 'artifacts', 'folders', 'referenced', 'outside', 'changed', 'attachments'])"))
 
 console.log('# one picture, one row')
 // The same image exists twice on disk: the file the user had, and the store's
@@ -355,8 +348,9 @@ check('the result page reports the copies it took', source.includes("t('done.mir
 
 console.log('# a refusal is a message, not a number')
 check('refused rows are rendered with their reason', source.includes("function refusedList("))
-check('the produced group renders its refusals', source.includes('artifacts-refused-list'))
-check('the referenced group renders its refusals', source.includes('referenced-refused-list'))
+check('the shared renderer renders a refusal list per group', source.includes('refusedList(`${id}-refused-list`'))
+check('the produced group passes its refusals in', source.includes('refused: plan.artifacts?.refused ?? []'))
+check('the referenced group passes its refusals in', source.includes('refused: plan.referenced?.refused ?? []'))
 check('the refusal list is capped', source.includes('const MAX_REFUSED_SHOWN = '))
 check('the cap is summarised', source.includes("t('refused.more')"))
 
@@ -434,6 +428,22 @@ check('the restore explains an ungrouped conversation',
   source.includes("t('trash.workspaceUngrouped')"))
 check('the restore mentions subagent conversations', source.includes("t('trash.workspaceSubagent')"))
 
+console.log('# folders')
+check('the dialog has a folder section', source.includes("t('section.folders')"))
+check('the section explains what a tick takes', source.includes("t('folders.warning')"))
+check('a folder row is a real component', source.includes('function FolderRow({'))
+check('a folder row states its real file count', source.includes("t('folders.files')"))
+check('a folder row warns about unlisted files', source.includes("t('folders.extra')"))
+check('a refused folder states its reason', source.includes("row.reason ?? t('folders.disabled')"))
+check('folder ids are part of the request', /folderIds,/.test(source))
+check('the empty-project-directory switch is sent',
+  source.includes('emptyParents,') && source.includes("t('record.emptyParents')"))
+check('the button warns when a folder takes unlisted files',
+  source.includes("t('confirm.trashFolders')"))
+check('the result page reports folders', source.includes("t('done.folders')"))
+check('the result page reports emptied project directories', source.includes("t('done.emptyParents')"))
+check('the trash panel knows the folder kind', source.includes("'trash.kind.folder'"))
+
 console.log('# safety rails')
 check('the dialog sends ids, never paths',
   /artifactIds: \[\.\.\.\(artifactIds \?\? \[\]\), \.\.\.outsideIds\],/.test(source)
@@ -456,21 +466,52 @@ check('the details toggle is focusable and typed', source.includes("React.create
 check('no unverified primitive is imported', !/RiskConfirmation|Tooltip/.test(source))
 
 console.log('# locale')
-const dictionarySource = source.slice(source.indexOf('const ZH = {'), source.indexOf('/** Human-readable byte size. */'))
-const keys = [...dictionarySource.matchAll(/^      '([^']+)':/gm)].map(match => match[1])
-check('the dictionaries are not empty', keys.length > 100, `keys: ${String(keys.length)}`)
-const zhCount = (dictionarySource.match(/^      '/gm) ?? []).length
-check('zh and en define the same number of keys', zhCount % 2 === 0, `total entries: ${String(zhCount)}`)
+// The two dictionaries are generated from one bilingual table, so the source of
+// truth is MESSAGES: each key carries exactly two strings, and the placeholders
+// of both languages match. Reading the table directly also catches a key that
+// exists in only one language, which two parallel literals could never prove.
+const messagesStart = source.indexOf('const MESSAGES = {')
+const messagesEnd = source.indexOf('/** The two flat dictionaries', messagesStart)
+const messagesSource = source.slice(messagesStart, messagesEnd)
+const messageLines = [...messagesSource.matchAll(/^      '([^']+)': \[(.*)\],$/gm)]
+const messageKeys = messageLines.map(match => match[1])
+check('the message table is not empty', messageKeys.length > 100, `keys: ${String(messageKeys.length)}`)
+check('every message key is unique', new Set(messageKeys).size === messageKeys.length)
+const unbalanced = messageLines.filter((match) => {
+  try {
+    return eval(`[${match[2]}]`).length !== 2
+  } catch {
+    return true
+  }
+})
+equal('every message carries exactly two languages', unbalanced.map(match => match[1]).join(', '), '')
+const placeholderMismatch = messageLines.filter((match) => {
+  const [zhText, enText] = eval(`[${match[2]}]`)
+  const of = text => [...String(text).matchAll(/\{(\w+)\}/g)].map(hit => hit[1]).sort().join(',')
+  return of(zhText) !== of(enText)
+})
+equal('both languages use the same placeholders', placeholderMismatch.map(match => match[1]).join(', '), '')
+// The generated dictionaries are what the locale service receives, so the split
+// itself has to be present and cover the same keys.
+check('the dictionaries are split from the table', source.includes('for (const [key, pair] of Object.entries(MESSAGES))'))
+check('both flat dictionaries are produced', source.includes('const ZH = {}') && source.includes('const EN = {}'))
 const used = new Set([...source.matchAll(/t\('([^']+)'\)/g)].map(match => match[1]))
-const unused = keys.filter(key => !used.has(key) && !key.startsWith('trash.kind.'))
-equal('every dictionary key is used', unused.join(', '), '')
+// The scope presets resolve their copy from the preset id, so their keys are
+// built as a template rather than written out at the call site.
+const dynamicPrefixes = [...source.matchAll(/t\(`([^`]*?)\$\{/g)].map(match => match[1])
+const unused = messageKeys.filter((key) => {
+  if (used.has(key)) return false
+  if (key.startsWith('trash.kind.')) return false
+  return !dynamicPrefixes.some(prefix => prefix !== '' && key.startsWith(prefix))
+})
+equal('every message key is used', unused.join(', '), '')
 for (const key of ['panel.trash', 'panel.hidden', 'panel.settings']) {
   check(`the plugin page section names ${key}`, used.has(key))
 }
 
 // `format()` leaves an unknown placeholder as the literal `{name}`, so a
 // template naming a value its call site never passes ships broken copy.
-const placeholders = new Set([...dictionarySource.matchAll(/\{(\w+)\}/g)].map(match => match[1]))
+const placeholders = new Set([...messagesSource.matchAll(/\{(\w+)\}/g)].map(match => match[1]))
 const supplied = new Set()
 for (const match of source.matchAll(/format\(t\('[^']+'\),\s*\{([\s\S]*?)\}\)/g)) {
   for (const key of match[1].matchAll(/(\w+)\s*:/g)) supplied.add(key[1])
@@ -478,5 +519,4 @@ for (const match of source.matchAll(/format\(t\('[^']+'\),\s*\{([\s\S]*?)\}\)/g)
 const unsatisfied = [...placeholders].filter(name => !supplied.has(name))
 equal('every placeholder in the dictionaries is supplied at some call site', unsatisfied.join(', '), '')
 
-console.log(`\n${String(checks - failures)}/${String(checks)} checks passed`)
-if (failures > 0) process.exitCode = 1
+harness.report()

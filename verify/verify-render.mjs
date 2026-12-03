@@ -19,20 +19,10 @@
  */
 import { readFileSync } from 'node:fs'
 
-let checks = 0
-let failures = 0
-function check(label, condition, detail) {
-  checks += 1
-  if (condition) {
-    console.log(`  ok   ${label}`)
-    return
-  }
-  failures += 1
-  console.log(`  FAIL ${label}${detail === undefined ? '' : ` — ${detail}`}`)
-}
-function equal(label, actual, expected) {
-  check(label, actual === expected, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
-}
+import harnessModule from './harness.cjs'
+
+const harness = harnessModule.create({ verbose: true })
+const { check, equal } = harness
 
 const SOURCE = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 
@@ -183,10 +173,14 @@ global.fetch = async (url, options) => {
   return { ok: true, status: 200, async json() { return payload } }
 }
 
-/** The ZH dictionary, sliced out of the bundle so the test asserts real copy. */
-const ZH_SOURCE = SOURCE.slice(SOURCE.indexOf('const ZH = {'), SOURCE.indexOf('const EN = {'))
+/** The bilingual message table, sliced out of the bundle so tests assert real copy. */
+const MESSAGE_SOURCE = SOURCE.slice(
+  SOURCE.indexOf('const MESSAGES = {'),
+  SOURCE.indexOf('/** The two flat dictionaries'),
+)
 const dictionary = new Map(
-  [...ZH_SOURCE.matchAll(/^      '([^']+)': '((?:[^'\\]|\\.)*)',/gm)].map(match => [match[1], match[2]]),
+  [...MESSAGE_SOURCE.matchAll(/^      '([^']+)': \[("(?:[^"\\]|\\.)*"), ("(?:[^"\\]|\\.)*")\],$/gm)]
+    .map(match => [match[1], JSON.parse(match[2])]),
 )
 /** Translate one key the way the delivered `t` would. */
 function t(key, values) {
@@ -308,6 +302,16 @@ function findAll(tree, type) {
   return found
 }
 
+/** The first element whose own text contains a phrase, or undefined. */
+function findByText(tree, phrase) {
+  let hit
+  walk(tree, (node) => {
+    if (hit !== undefined) return
+    if (textOf(node).includes(phrase)) hit = node
+  })
+  return hit
+}
+
 /** All text in the tree, for assertions about what the user would read. */
 function textOf(tree) {
   const parts = []
@@ -331,7 +335,11 @@ const PLAN = {
   origin: 'session',
   live: false,
   sessions: ['session-render-0001'],
-  store: { directories: ['D:\\home\\sessions\\p\\session-render-0001'], bytes: 4096 },
+  store: {
+    directories: ['D:\\home\\sessions\\p\\session-render-0001'],
+    bytes: 4096,
+    parents: [{ path: 'D:\\home\\sessions\\p', name: 'p', sessionCount: 1 }],
+  },
   projectionCache: { path: '', exists: true, bytes: 512 },
   children: [{ sessionId: 'child-1', parentSession: 'session-render-0001', title: '子代理', cwd: 'D:\\demo', origin: 'subagent', running: false, bytes: 100 }],
   artifacts: {
@@ -369,6 +377,23 @@ const PLAN = {
     truncated: false,
   },
   changed: { items: [], totalBytes: 0, truncated: false, window: { start: 1, end: 2 } },
+  folders: {
+    items: [{
+      id: 'f1',
+      path: 'D:\\demo\\out',
+      displayPath: 'D:\\demo\\out',
+      relative: 'out',
+      name: 'out',
+      depth: 1,
+      files: 3,
+      bytes: 30,
+      listed: 1,
+      fileIds: ['a1'],
+      empty: false,
+      deletable: true,
+    }],
+    truncated: false,
+  },
   attachments: {
     ids: ['sha256:' + 'e'.repeat(64)],
     // Standalone: no `mirrorOf`, because nothing deletable owns these bytes.
@@ -376,7 +401,7 @@ const PLAN = {
       { id: 'sha256:' + 'e'.repeat(64), name: 'note.md', bytes: 7, mediaType: 'text/markdown' },
     ],
   },
-  trash: { retentionDays: 30, maxBytes: 1024, usedBytes: 0, directory: '' },
+  trash: { retentionDays: 30, maxBytes: 1024, usedBytes: 0, directory: '', dialogMode: 'detailed', dialogGear: 1 },
   warnings: [],
 }
 scanReply = PLAN
@@ -405,7 +430,7 @@ try {
 console.log('# the dialog renders a real plan without throwing')
 check('the dialog renders', threw === null, threw?.message)
 if (threw !== null) {
-  console.log(`\n${String(checks - failures)}/${String(checks)} checks passed`)
+  harness.report()
   process.exit(1)
 }
 
@@ -425,10 +450,10 @@ console.log('# only the produced files open by default')
   // A collapsed section renders its header button but none of its body, so the
   // body's own strings are what proves the section is closed.
   const headers = findAll(tree, 'button').filter(row => String(row.props.className ?? '').includes('section-head'))
-  // record, children, artifacts, referenced, changed, attachments. The outside
-  // section is absent from this plan because it holds produced files only and
-  // this conversation produced none outside its working directory.
-  equal('every section renders a header', headers.length, 6)
+  // record, children, artifacts, folders, referenced, changed, attachments. The
+  // outside section is absent from this plan because it holds produced files only
+  // and this conversation produced none outside its working directory.
+  equal('every section renders a header', headers.length, 7)
   const expanded = headers.filter(row => row.props['aria-expanded'] === true)
   equal('exactly one section starts expanded', expanded.length, 1)
   check('the expanded one lists the produced file', text.includes('out.txt'))
@@ -651,6 +676,236 @@ console.log('# the error boundary is what a real crash lands in')
   }
 }
 
+console.log('# a folder can be ticked as one item')
+{
+  // Earlier blocks replaced the canned scan reply; put the folder-bearing plan back.
+  scanReply = PLAN
+  const folderTree = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+  const header = findAll(folderTree, 'button')
+    .find(row => String(row.props.className ?? '').includes('section-head') && textOf(row).includes('文件夹'))
+  check('the folder section has a header', header !== undefined)
+  header.props.onClick()
+  const opened = await settle('dialog')
+  const openedText = textOf(opened)
+  check('the folder is listed by its relative path', openedText.includes('out'))
+  check('the folder states how many files it really holds', openedText.includes('3 个文件'))
+  check('the folder warns about the files the plan never listed', openedText.includes('2 个文件未在上面的列表里'))
+  // Open the folder itself: its files are nested rows, not a second flat list.
+  const flatRows = findAll(opened, 'input')
+    .filter(row => String(row.props['aria-label'] ?? '').includes('out.txt'))
+  const chevron = findAll(opened, 'button')
+    .find(row => String(row.props['aria-label'] ?? '').includes('D:\\demo\\out'))
+  check('the folder can be expanded', chevron !== undefined)
+  chevron.props.onClick()
+  const nestedTree = await settle('dialog')
+  const nestedRows = findAll(nestedTree, 'input')
+    .filter(row => String(row.props['aria-label'] ?? '').includes('out.txt'))
+  equal('expanding the folder reveals a nested row', nestedRows.length, flatRows.length + 1)
+  const nested = nestedRows.at(-1)
+  equal('the nested file is ticked because produced files start ticked', nested?.props?.checked, true)
+
+  const folderBox = findAll(nestedTree, 'input')
+    .find(row => String(row.props['aria-label'] ?? '') === 'D:\\demo\\out')
+  check('the folder has its own checkbox', folderBox !== undefined)
+  folderBox.props.onChange()
+  const ticked = await settle('dialog')
+  const tickedText = textOf(ticked)
+  check('the summary counts the folder', tickedText.includes('连同 1 个文件夹'))
+  check('the summary counts the unlisted files', tickedText.includes('含 2 个未列出的文件'))
+  const covered = findAll(ticked, 'input')
+    .filter(row => String(row.props['aria-label'] ?? '').includes('out.txt'))
+    .at(-1)
+  check('a file covered by the folder is shown ticked', covered?.props?.checked === true)
+  check('and its checkbox is disabled', covered?.props?.disabled === true)
+
+  const modal = findAll(ticked, 'Modal').at(-1)
+  const footerTree = expand(modal?.props?.footer, 'footer')
+  const footerText = textOf(footerTree)
+  check('the button warns about unlisted files', footerText.includes('含未列出的文件'))
+  const confirm = findAll(footerTree, 'Button').at(-1)
+  requests.length = 0
+  confirm.props.onClick()
+  await new Promise((resolve) => { setImmediate(resolve) })
+  const purge = requests.find(row => row.url.endsWith('/purge'))
+  check('pressing it sends a purge request', purge !== undefined)
+  equal('the request carries the folder id', (purge?.body?.folderIds ?? []).join(','), 'f1')
+  equal('the request offers to clean empty project directories', purge?.body?.include?.emptyParents, true)
+}
+
+console.log('# the dialog has a detailed view and a simple view')
+{
+  // The view switch is the entry point for the whole feature: if it does not
+  // render, neither does any preset.
+  scanReply = PLAN
+  const tree = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+  const switchText = textOf(tree)
+  check('the summary bar offers a view switch', switchText.includes('详细') && switchText.includes('简洁'))
+  const switchButtons = findAll(tree, 'button')
+    .filter(row => row.props['aria-pressed'] !== undefined)
+  check('the switch renders both options', switchButtons.length >= 2)
+  check('the detailed view is the default',
+    switchButtons.some(row => String(row.props.children).includes('详细') && row.props['aria-pressed'] === true))
+
+  const simpleButton = switchButtons.find(row => String(row.props.children).includes('简洁'))
+  check('the simple option has a handler', typeof simpleButton?.props?.onClick === 'function')
+  simpleButton.props.onClick()
+  const simpleTree = await settle('dialog')
+  const simpleText = textOf(simpleTree)
+  check('the simple view renders', simpleText.includes('删除范围'))
+  for (const name of ['只删对话', '对话 + 产出 + 文件夹', '全部', '只删文件（保留对话）']) {
+    check(`the simple view offers the preset 「${name}」`, simpleText.includes(name))
+  }
+  check('the simple view hides the per-file search box',
+    !findAll(simpleTree, 'input').some(row => row.props.type === 'search'))
+  check('the simple view states the referenced files it will not delete', simpleText.includes('只列出、不删除'))
+  check('a preset describes what it will delete', simpleText.includes('将删除'))
+  check('the folder preset warns about unlisted files', simpleText.includes('不在列表里'))
+}
+
+console.log('# each preset produces the request its card promises')
+{
+  // One preset per case. The request body is the contract: a preset that renders
+  // correctly but sends the wrong ids would delete the wrong thing.
+  const cases = [
+    { gear: '只删对话', record: true, artifacts: [], folders: [], changed: [], outside: [] },
+    { gear: '对话 + 产出 + 文件夹', record: true, artifacts: ['a1'], folders: ['f1'], changed: [], outside: [] },
+    { gear: '全部', record: true, artifacts: ['a1'], folders: ['f1'], changed: ['c1'], outside: [] },
+    { gear: '只删文件（保留对话）', record: false, artifacts: ['a1'], folders: [], changed: [], outside: [] },
+  ]
+  for (const [index, expected] of cases.entries()) {
+    const scan = {
+      ...PLAN,
+      changed: {
+        items: [{ id: 'c1', path: 'D:\\demo\\scratch.bin', displayPath: 'D:\\demo\\scratch.bin', dir: 'D:\\demo', bytes: 3, sources: [], scope: 'inside' }],
+        totalBytes: 3,
+        truncated: false,
+        window: { start: 1, end: 2 },
+      },
+    }
+    scanReply = scan
+    // Every case starts from the detailed view so the preset is applied by the
+    // click under test, not by the open-time default.
+    const tree = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+    const toSimple = findAll(tree, 'button')
+      .find(row => row.props['aria-pressed'] !== undefined && String(row.props.children).includes('简洁'))
+    toSimple.props.onClick()
+    const simple = await settle('dialog')
+    const card = findAll(simple, 'div')
+      .find(row => row.props.role === 'button' && textOf(row).includes(expected.gear))
+    check(`preset ${String(index + 1)} 「${expected.gear}」 renders as a card`, card !== undefined)
+    card.props.onClick()
+    const applied = await settle('dialog')
+    const modal = findAll(applied, 'Modal').at(-1)
+    const footer = findAll(expand(modal?.props?.footer, 'footer'), 'Button').at(-1)
+    requests.length = 0
+    footer.props.onClick()
+    await new Promise((resolve) => { setImmediate(resolve) })
+    const purge = requests.find(row => row.url.endsWith('/purge'))
+    check(`preset ${String(index + 1)} sends a purge request`, purge !== undefined)
+    if (purge === undefined) continue
+    equal(`preset ${String(index + 1)} sets the conversation switch`, purge.body.include.record, expected.record)
+    equal(`preset ${String(index + 1)} sends the produced ids`,
+      (purge.body.artifactIds ?? []).join(','), expected.artifacts.join(','))
+    equal(`preset ${String(index + 1)} sends the folder ids`,
+      (purge.body.folderIds ?? []).join(','), expected.folders.join(','))
+    equal(`preset ${String(index + 1)} sends the changed ids`,
+      (purge.body.changedIds ?? []).join(','), expected.changed.join(','))
+    equal(`preset ${String(index + 1)} keeps attachments out of a kept conversation`,
+      purge.body.include.attachments, expected.record)
+  }
+}
+
+console.log('# switching views never rewrites the selection')
+{
+  scanReply = PLAN
+
+  /** Press the primary button of a freshly rendered dialog and return its body. */
+  const sendFrom = async (target) => {
+    const modal = findAll(target, 'Modal').at(-1)
+    const footer = findAll(expand(modal?.props?.footer, 'footer'), 'Button').at(-1)
+    requests.length = 0
+    footer.props.onClick()
+    for (let tick = 0; tick < 20; tick += 1) {
+      await new Promise((resolve) => { setImmediate(resolve) })
+      const found = requests.find(row => row.url.endsWith('/purge'))
+      if (found !== undefined) return found.body
+    }
+    return undefined
+  }
+
+  // Two independent opens, because pressing the button replaces the body with the
+  // result page: comparing a request needs a dialog that still has its footer.
+  const detailedTree = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+  const detailedBody = await sendFrom(detailedTree)
+
+  const simpleOpen = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+  findAll(simpleOpen, 'button')
+    .find(row => row.props['aria-pressed'] !== undefined && String(row.props.children).includes('简洁'))
+    .props.onClick()
+  const simpleTree = await settle('dialog')
+  const simpleBody = await sendFrom(simpleTree)
+  equal('switching to simple leaves the request identical',
+    JSON.stringify(simpleBody), JSON.stringify(detailedBody))
+
+  // A hand-edited selection that happens to equal a preset is reported as that
+  // preset: unticking the only produced file leaves exactly "conversation only".
+  const editedOpen = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+  findAll(editedOpen, 'input')
+    .find(row => String(row.props['aria-label'] ?? '').includes('out.txt'))
+    .props.onChange()
+  const edited = await settle('dialog')
+  const editedBody = await sendFrom(edited)
+  equal('unticking a file reaches the request', (editedBody.artifactIds ?? []).join(','), '')
+
+  const editedSimpleOpen = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+  findAll(editedSimpleOpen, 'input')
+    .find(row => String(row.props['aria-label'] ?? '').includes('out.txt'))
+    .props.onChange()
+  const editedSimple = await settle('dialog')
+  findAll(editedSimple, 'button')
+    .find(row => row.props['aria-pressed'] !== undefined && String(row.props.children).includes('简洁'))
+    .props.onClick()
+  check('a selection that matches a preset highlights that preset',
+    findByText(await settle('dialog'), '只删对话') !== undefined)
+  check('and it is not labelled custom', !textOf(await settle('dialog')).includes('自定义'))
+
+  // A selection that matches no preset must say so rather than claim a preset.
+  const customOpen = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+  findAll(customOpen, 'Checkbox')
+    .find(row => String(row.props.label ?? '').includes('同时删除对话本身'))
+    .props.onChange()
+  const customEdited = await settle('dialog')
+  findAll(customEdited, 'button')
+    .find(row => row.props['aria-pressed'] !== undefined && String(row.props.children).includes('简洁'))
+    .props.onClick()
+  const customTree = await settle('dialog')
+  check('a hand-edited selection is labelled custom in the simple view',
+    textOf(customTree).includes('自定义'))
+}
+
+console.log('# the saved view preference is honoured')
+{
+  scanReply = { ...PLAN, trash: { ...PLAN.trash, dialogMode: 'simple', dialogGear: 4 } }
+  const tree = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+  const text = textOf(tree)
+  check('the dialog opens simple when that is the saved preference', text.includes('删除范围'))
+  check('the saved preset is applied', text.includes('只删文件（保留对话）'))
+  const modal = findAll(tree, 'Modal').at(-1)
+  const footer = findAll(expand(modal?.props?.footer, 'footer'), 'Button').at(-1)
+  requests.length = 0
+  footer.props.onClick()
+  await new Promise((resolve) => { setImmediate(resolve) })
+  const purge = requests.find(row => row.url.endsWith('/purge'))
+  equal('the saved preset keeps the conversation', purge?.body?.include?.record, false)
+
+  // A Host half from 1.5.0 sends no preference at all; that must mean detailed.
+  scanReply = { ...PLAN, trash: { retentionDays: 30, maxBytes: 1024, usedBytes: 0, directory: '' } }
+  const legacy = await mountDialog(purgeStore, { sessionId: PLAN.sessionId, displayTitle: PLAN.title })
+  const legacyText = textOf(legacy)
+  check('a plan without a preference falls back to detailed', !legacyText.includes('删除范围'))
+  check('the detailed view is still a working dialog', legacyText.includes('将删除'))
+}
+
 console.log('# the recycle bin renders groups with their roles')
 {
   // The panel's data comes from `/trash/list`; stub one response with a group
@@ -753,5 +1008,4 @@ console.log('# the recycle bin renders groups with their roles')
   }
 }
 
-console.log(`\n${String(checks - failures)}/${String(checks)} checks passed`)
-if (failures > 0) process.exitCode = 1
+harness.report()

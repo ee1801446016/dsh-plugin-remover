@@ -31,25 +31,10 @@ import { dirname, join, normalize } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 
 import { internals } from '../lib/index.js'
+import harnessModule from './harness.cjs'
 
-let checks = 0
-let failures = 0
-
-function check(label, condition, detail) {
-  checks += 1
-  if (condition) return
-  failures += 1
-  console.log(`  FAIL ${label}${detail === undefined ? '' : ` — ${detail}`}`)
-}
-
-function equal(label, actual, expected) {
-  check(label, actual === expected, `expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
-}
-
-function group(label, fn) {
-  console.log(`# ${label}`)
-  return fn()
-}
+const harness = harnessModule.create()
+const { check, equal, group } = harness
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -634,6 +619,33 @@ await group('settings', async () => {
   equal('the sidebar entry can be switched back on', backOn.showSidebarTrash, true)
   // Back to the defaults, so the next assertions are meaningful.
   await internals.writeTrashSettings(HOME, { retentionDays: 30, maxBytes: 2 * 1024 * 1024 * 1024 })
+})
+
+await group('the dialog view is a stored preference', async () => {
+  const fresh = await internals.readTrashSettings(HOME)
+  equal('the dialog opens detailed by default', fresh.dialogMode, 'detailed')
+  equal('the default scope preset is the conservative one', fresh.dialogGear, 1)
+
+  const simple = await internals.writeTrashSettings(HOME, { dialogMode: 'simple', dialogGear: 3 })
+  equal('a known view is stored', simple.dialogMode, 'simple')
+  equal('a known preset is stored', simple.dialogGear, 3)
+
+  // An unknown value must never break a scan: the reader falls back instead.
+  const bogus = await internals.writeTrashSettings(HOME, { dialogMode: 'fancy', dialogGear: 9 })
+  equal('an unknown view falls back to the stored one', bogus.dialogMode, 'simple')
+  equal('an unknown preset falls back to the stored one', bogus.dialogGear, 3)
+
+  // The settings document is a patch: writing one field must not reset another.
+  const retention = await internals.writeTrashSettings(HOME, { retentionDays: 9 })
+  equal('writing the retention keeps the view', retention.dialogMode, 'simple')
+  equal('writing the retention keeps the preset', retention.dialogGear, 3)
+
+  // The scan response carries the preference, so the dialog needs no second call.
+  const plan = await internals.buildPlan(ctx, SESSIONS.other)
+  equal('the plan carries the saved view', plan.trash.dialogMode, 'simple')
+  equal('the plan carries the saved preset', plan.trash.dialogGear, 3)
+
+  await internals.writeTrashSettings(HOME, { dialogMode: 'detailed', dialogGear: 1, retentionDays: 30 })
 })
 
 await group('expiry', async () => {
@@ -1515,10 +1527,234 @@ await group('the scan route reports the workspace slot', async () => {
 })
 
 // ---------------------------------------------------------------------------
+// Folders
+// ---------------------------------------------------------------------------
+
+const FOLDER_DIR = join(ROOT, 'folder-workspace')
+const folderFiles = {
+  a: join(FOLDER_DIR, 'pkg', 'a.txt'),
+  b: join(FOLDER_DIR, 'pkg', 'sub', 'b.txt'),
+  // Never named by a tool call. A whole-folder move takes it anyway, which is
+  // exactly what the row's "extra files" warning is about.
+  c: join(FOLDER_DIR, 'pkg', 'sub', 'c.txt'),
+  x: join(FOLDER_DIR, 'other', 'x.txt'),
+}
+for (const path of Object.values(folderFiles)) {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, `// ${path}\n`, 'utf8')
+}
+const FOLDER_SESSION = seedExtra('session-folders-7777', FOLDER_DIR, folderFiles.a)
+events[FOLDER_SESSION].push(writeCall('write', folderFiles.b))
+
+await group('folder rows', async () => {
+  const plan = await internals.buildPlan(ctx, FOLDER_SESSION)
+  const rows = plan.folders.items
+  const pkg = rows.find(row => row.relative === 'pkg')
+  const sub = rows.find(row => row.relative === join('pkg', 'sub'))
+  check('the folder holding a produced file is listed', pkg !== undefined)
+  check('its subfolder is listed too', sub !== undefined)
+  equal('the working directory itself is never a row',
+    rows.some(row => internals.samePath(row.path, FOLDER_DIR)), false)
+  equal('a folder holding no produced file is not listed',
+    rows.some(row => row.relative === 'other'), false)
+  equal('the real file count includes the unlisted file', pkg?.files, 3)
+  equal('only the files the plan knows are counted as listed', pkg?.listed, 2)
+  check('the row carries its byte total', typeof pkg?.bytes === 'number' && pkg.bytes > 0)
+  check('the id is a folder id', /^f[0-9a-f]{12}$/.test(pkg?.id ?? ''))
+  equal('an ordinary folder is deletable', pkg?.deletable, true)
+  equal('the subfolder counts its own two files', sub?.files, 2)
+  equal('the subfolder lists one of them', sub?.listed, 1)
+})
+
+await group('a dependency store is never offered as a folder', async () => {
+  const storeDir = join(ROOT, 'noise-workspace')
+  const inside = join(storeDir, 'node_modules', 'pkg', 'index.js')
+  const normal = join(storeDir, 'src', 'main.js')
+  mkdirSync(dirname(inside), { recursive: true })
+  mkdirSync(dirname(normal), { recursive: true })
+  writeFileSync(inside, 'module\n', 'utf8')
+  writeFileSync(normal, 'main\n', 'utf8')
+  const noise = seedExtra('session-noise-0001', storeDir, inside)
+  events[noise].push(writeCall('write', normal))
+  const plan = await internals.buildPlan(ctx, noise)
+  const relatives = plan.folders.items.map(row => row.relative)
+  check('the ordinary folder is listed', relatives.includes('src'))
+  check('the dependency store is not offered as a folder',
+    relatives.every(name => !name.split(/[\\/]/).includes('node_modules')),
+    relatives.join(','))
+})
+
+await group('a ticked folder takes its whole tree', async () => {
+  const plan = await internals.buildPlan(ctx, FOLDER_SESSION)
+  const pkg = plan.folders.items.find(row => row.relative === 'pkg')
+  const result = await internals.purge(ctx, {
+    sessionId: FOLDER_SESSION,
+    include: { record: true, cache: true, children: true, attachments: false, emptyParents: false },
+    // The files are ticked as well: the folder must win without producing a
+    // second move for the same path or a phantom "source missing" error.
+    artifactIds: plan.artifacts.items.map(row => row.id),
+    folderIds: [pkg.id],
+  })
+  equal('the purge succeeds', result.ok, true)
+  equal('the folder is reported as removed', result.removed.folders.length, 1)
+  check('the folder bytes are counted', result.removed.folderBytes > 0)
+  equal('the folder left the disk', existsSync(join(FOLDER_DIR, 'pkg')), false)
+  equal('the unlisted file inside it is gone too', existsSync(folderFiles.c), false)
+  equal('the untouched sibling tree survives', existsSync(folderFiles.x), true)
+  equal('a file covered by the folder is not counted twice', result.removed.artifacts.length, 0)
+
+  const manifest = JSON.parse(readFileSync(
+    join(internals.trashGroups(HOME), result.trash.groupKey, 'manifest.json'), 'utf8'))
+  const folderItem = manifest.items.find(item => item.kind === 'folder')
+  check('the manifest stores the folder as one item', folderItem !== undefined)
+  equal('the folder item records its original path', folderItem?.originalPath, pkg.path)
+  equal('a folder is a file role, not a record role', folderItem?.role, 'file')
+
+  const restored = await runRestore(result.trash.groupKey, [folderItem.path])
+  equal('the folder restores as one item', restored.restored.length, 1)
+  check('the unlisted file comes back with it', existsSync(folderFiles.c))
+  check('the nested file comes back too', existsSync(folderFiles.b))
+  equal('and its bytes are unchanged', readFileSync(folderFiles.c, 'utf8'), `// ${folderFiles.c}\n`)
+})
+
+await group('ticking only a file leaves the folder', async () => {
+  const soloDir = join(ROOT, 'solo-workspace')
+  const only = join(soloDir, 'solo', 'only.txt')
+  const other = join(soloDir, 'solo', 'other.txt')
+  mkdirSync(dirname(only), { recursive: true })
+  writeFileSync(only, 'only\n', 'utf8')
+  writeFileSync(other, 'other\n', 'utf8')
+  const solo = seedExtra('session-solo-8888', soloDir, only)
+  const plan = await internals.buildPlan(ctx, solo)
+  const row = plan.folders.items.find(item => item.relative === 'solo')
+  const result = await internals.purge(ctx, {
+    sessionId: solo,
+    include: { record: false, cache: false, children: false, attachments: false },
+    artifactIds: plan.artifacts.items.map(item => item.id),
+    folderIds: [],
+  })
+  equal('the file deletion succeeds', result.ok, true)
+  equal('the ticked file is gone', existsSync(only), false)
+  equal('its folder is still there', existsSync(join(soloDir, 'solo')), true)
+  equal('the unticked file beside it is untouched', existsSync(other), true)
+  check('the plan had offered the folder', row !== undefined)
+})
+
+await group('a folder with a link is refused', async () => {
+  const linkDir = join(ROOT, 'link-workspace')
+  const produced = join(linkDir, 'linked', 'real.txt')
+  mkdirSync(dirname(produced), { recursive: true })
+  writeFileSync(produced, 'real\n', 'utf8')
+  const target = join(OUTSIDE, 'link-target.txt')
+  writeFileSync(target, 'target\n', 'utf8')
+  try {
+    symlinkSync(target, join(linkDir, 'linked', 'escape.txt'))
+  } catch {
+    // A host without symlink permission cannot run this check.
+    return
+  }
+  const linked = seedExtra('session-linked-9999', linkDir, produced)
+  const plan = await internals.buildPlan(ctx, linked)
+  const row = plan.folders.items.find(item => item.relative === 'linked')
+  equal('the row marks the folder undeletable', row?.deletable, false)
+  check('the row states a reason', typeof row?.reason === 'string' && row.reason !== '')
+  const expansion = await internals.expandSelectedFolders(plan, internals.selectionOf({ folderIds: [row.id] }))
+  equal('the purge expansion refuses it', expansion.items.length, 0)
+  check('and reports why', expansion.errors.some(error => error.step === 'folder'))
+  equal('the folder is left alone', existsSync(produced), true)
+})
+
+await group('a folder that is itself a link is refused', async () => {
+  const linkRoot = join(ROOT, 'link-root-workspace')
+  const realDir = join(ROOT, 'link-target-dir')
+  mkdirSync(linkRoot, { recursive: true })
+  mkdirSync(realDir, { recursive: true })
+  const produced = join(realDir, 'inside.txt')
+  writeFileSync(produced, 'inside\n', 'utf8')
+  const junction = join(linkRoot, 'junction')
+  try {
+    symlinkSync(realDir, junction, 'junction')
+  } catch {
+    // A host without symlink permission cannot run this check.
+    return
+  }
+
+  // First line of defence: a path that leaves the working directory through a
+  // link resolves outside it, so no folder row is derived for the link at all.
+  const derived = await internals.collectFolderRows(
+    [{ id: 'a000000000009', path: join(junction, 'inside.txt') }],
+    [realpathSync(linkRoot)],
+    HOME,
+  )
+  equal('no folder row is derived for a link pointing out of the workspace', derived.items.length, 0)
+
+  // Second line: even if a row did name a link, the purge re-checks it and
+  // refuses instead of moving whatever it points at.
+  const row = {
+    id: 'f000000000009',
+    path: junction,
+    displayPath: junction,
+    relative: 'junction',
+    name: 'junction',
+    depth: 1,
+    files: 1,
+    bytes: 7,
+    listed: 0,
+    fileIds: [],
+    empty: false,
+    deletable: false,
+    reason: '文件夹本身是符号链接或目录联接，整删会动到链接目标，已跳过',
+  }
+  const fakePlan = {
+    home: HOME,
+    sessionId: 'session-fake-0001',
+    cwds: [realpathSync(linkRoot)],
+    folders: { items: [row], truncated: false },
+  }
+  const expansion = await internals.expandSelectedFolders(fakePlan, internals.selectionOf({ folderIds: [row.id] }))
+  equal('the purge expansion refuses a linked folder', expansion.items.length, 0)
+  check('and reports why', expansion.errors.some(error => error.step === 'folder'))
+  equal('the link target is untouched', existsSync(produced), true)
+  equal('the link itself is untouched', existsSync(junction), true)
+})
+
+await group('an emptied project directory is cleaned up', async () => {
+  const soloProject = '--solo-project--'
+  const soloId = 'session-solo-project-0001'
+  const projectCwd = join(ROOT, 'project-workspace')
+  headers[soloId] = { version: 4, id: soloId, createdAt: 3000, cwd: projectCwd, isSeeded: false }
+  events[soloId] = []
+  mkdirSync(join(HOME, 'sessions', soloProject, soloId), { recursive: true })
+  const line = { type: 'session', version: 4, id: soloId, createdAt: 3000, isSeeded: false, delegationDepth: 0, cwd: headers[soloId].cwd }
+  writeFileSync(join(HOME, 'sessions', soloProject, soloId, 'session.v4.jsonl.zstd'), Buffer.concat([
+    zstdCompressSync(Buffer.from(`${JSON.stringify(line)}\n`, 'utf8')),
+    zstdCompressSync(Buffer.from(`${JSON.stringify({ type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } })}\n`, 'utf8')),
+  ]))
+  refreshStored()
+  const plan = await internals.buildPlan(ctx, soloId)
+  const parent = join(HOME, 'sessions', soloProject)
+  check('the plan names the project directory it would empty',
+    plan.store.parents.some(row => internals.samePath(row.path, parent)))
+  const result = await internals.purge(ctx, { sessionId: soloId, include: { record: true, emptyParents: true } })
+  equal('the purge succeeds', result.ok, true)
+  equal('the emptied project directory is gone', existsSync(parent), false)
+  equal('and is reported', result.removed.emptyParents.length, 1)
+})
+
+await group('folder selection normalization', () => {
+  const plain = internals.selectionOf({})
+  equal('emptyParents defaults on', plain.emptyParents, true)
+  equal('folders default to none', plain.folderIds.length, 0)
+  const off = internals.selectionOf({ include: { emptyParents: false } })
+  equal('emptyParents can be switched off', off.emptyParents, false)
+  const junk = internals.selectionOf({ folderIds: ['f1', 2, null, '', 'f2'] })
+  equal('non-string folder ids are dropped', junk.folderIds.join(','), 'f1,f2')
+})
+
+// ---------------------------------------------------------------------------
 // Report
 // ---------------------------------------------------------------------------
 
 rmSync(ROOT, { recursive: true, force: true })
 
-console.log(`\n${String(checks - failures)}/${String(checks)} checks passed`)
-if (failures > 0) process.exitCode = 1
+harness.report()

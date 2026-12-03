@@ -56,21 +56,42 @@ All three dialogs handle their own size and scrolling: the width follows the vie
 
 The delete dialog is also **sectioned and collapsible**: each of the six sections is one row that states its own count and size, only the produced files start open, and a sticky summary bar on top carries the counts, the record switch, expand/collapse, and the path filter. The whole decision — what goes, how much of it, where the button is — fits one screen instead of scrolling past six open lists.
 
-## What the delete dialog shows
+The dialog has two views, and they **share one selection**:
+
+- **Detailed** (the default): the six sections below, ticked item by item.
+- **Simple**: four **deletion-scope presets** picked in one click, with no per-file ticking.
+
+The switch sits at the right of the summary bar. Switching **never changes what is ticked** — a preset writes the same selection state the checkboxes write, so the request body has the same fields and structure, and the Host still re-validates every id. When the detailed selection happens to equal a preset, that preset is highlighted; otherwise the simple view says "Custom (from detailed mode)".
+
+| Preset | Name | What it takes |
+|---|---|---|
+| 1 | **Conversation only** | Conversation files, projection cache, subagents, attachments; nothing in the working directory |
+| 2 | Conversation, produced files, and folders | Adds the files it wrote, the folders holding them, and produced files outside the working directory (a folder takes its unlisted files too) |
+| 3 | Everything | Adds files that changed during the conversation (the card says their origin is uncertain) |
+| 4 | Files only (keep the conversation) | The conversation stays; only the ticked files go, grouped under it. Attachments are forced off by the Host |
+
+Every card states what that preset would take — conversation items, subagents, files, folders with their unlisted-file count, attachments, and total bytes — and its **Details** link switches back to the detailed view with the groups that preset touched expanded.
+
+Two preferences live on the plugin page: the dialog's **default view** and its **default preset** (1–4, shipping at 1, the most conservative). The default preset applies only when the dialog opens directly in simple mode; changing the preset inside a dialog never rewrites the setting.
+
+## What the delete dialog shows (detailed view)
 
 Each section is ticked separately, and each one collapses:
 
 | Section | Default | Meaning |
 |---|---|---|
-| **Conversation files** | ticked, un-tickable | The conversation's storage directories and its projection cache; unticking keeps the conversation and deletes only files |
+| **Conversation files** | ticked, un-tickable | The conversation's storage directories and its projection cache; unticking keeps the conversation and deletes only files. If `sessions/<project>/` is left with no conversation at all, that empty directory is removed too (switchable in the same section) |
 | **Subagent conversations** | all | Every subagent conversation it spawned, including grandchildren. Deleting the parent leaves them with no entry point, hence the default |
 | **Files it produced** | all | Files written through `write`, `edit`, or `str_replace_editor` |
+| **Folders** | **none** | Folders holding the files above. **Ticking a folder moves the whole folder and everything inside it to the recycle bin**; ticking only a file inside it deletes just that file and keeps the folder. Only folders inside the working directory that actually held a file of this conversation are listed — the working directory itself never is |
 | **Files it read** | — | Files read through `read` or `read_image` but never written. **Listed only, never deleted** (see below) |
 | **Produced outside the working directory** | **none** | Files this conversation **wrote** but not inside its working directory. Collapsed and unticked by default; removed only when you tick one, and a restore puts it back at its absolute path |
 | **Changed during the conversation** | **none** | Files inside the working directory whose mtime falls inside the conversation's own event span — this is what catches products written by a script or a shell command. **Provenance unknown**, hence unticked |
 | **Attachment objects** | ticked | Images/files you dropped into the input; only those no other conversation references. One whose bytes are identical to a file listed above is folded into that row instead of appearing twice |
 
 Every *deletable* file list is selectable **row by row**; anything unticked is untouched, byte for byte. Each has Select none, and one path filter in the summary bar serves all of them. The read-only list has no checkboxes.
+
+**The folder section's rules.** It lists only folders **inside the working directory** that held a produced or changed file — the working directory itself never becomes a row, and produced files outside it stay single-file rows, so one tick cannot take a tree you never looked at. A folder row states how many files and bytes it really holds; when some of them are not in the lists above, it says in the warning colour how many extra entries the tick would take, and the button becomes "Move to recycle bin (with unlisted files)". A folder containing a symbolic link or junction, or holding more than 5000 entries, is refused with its reason (a cross-volume copy follows links, which this plugin cannot promise to make reversible). A restore puts the whole folder back at its original path.
 
 **Why can't "Files it read" be deleted?** It lists what the log saw through `read` / `read_image` without writing. The problem is that **the log cannot tell "this conversation generated the file and read it back" from "this file was already here"** — both record the same `read` call. 1.3.0 offered a checkbox, which meant deleting a conversation could take a source document you never meant to give up. So this section shows paths and sizes only, with no delete control; clean them up in Explorer. Its value is showing you what the conversation actually touched.
 
@@ -256,23 +277,38 @@ You can also use **Plugins → Add plugin** and pick a local directory.
 
 ## Structure and verification
 
+The Host half is split into 16 focused modules; `lib/index.js` only re-exports:
+
 | Path | Purpose |
 |---|---|
-| `lib/index.js` | Host half: plan derivation, selection, recycle bin, hidden conversations |
-| `lib/client.js` | Browser half: delete dialog (with per-file details), recycle-bin panel, hidden panel, plugin-page section |
-| `locale/` | Localized plugin name and description (`meta.title` / `meta.description`) |
-| `icon.svg` | The icon shown on the plugin page |
-| `verify/` | Six offline suites (Host / Client / real render / route level / crash regression / scan regression) plus one live served-bundle suite |
+| `lib/index.js` | Entry point: exports `name` / `version` / `inject` / `apply` / `internals` |
+| `lib/constants.js` | Package name, version, route prefix, every limit, default settings |
+| `lib/internals.js` | The frozen 62-key test contract |
+| `lib/paths.js` | Path folding, containment, the operating-system refusals |
+| `lib/fs-utils.js` | Directory measurement (memoized), cross-volume moves, hashing |
+| `lib/scan.js` | Derives produced / referenced / changed files and folder rows from the log |
+| `lib/sessions.js` | Session headers, log reading, storage directories, attachment mirrors |
+| `lib/trash/` | Recycle bin: settings, manifest storage, restore and re-attachment |
+| `lib/plan.js` | Assembles the deletion plan |
+| `lib/purge.js` | Executes it: capacity, quiesce, bin or permanent, empty-directory cleanup |
+| `lib/http.js` / `lib/routes.js` | Request validation and the eight route handlers |
+| `lib/client.js` | Browser half, one self-contained file (see below): the two dialog views, recycle-bin panel, hidden panel, plugin-page section |
+| `locale/` | Localized plugin name and description |
+| `verify/` | Seven offline suites plus one live served-bundle suite |
+
+The browser half **must stay a single file**: DSH's client module system loads a prebuilt bundle and the factory's `require` resolves only registered module ids, never relative paths. It is therefore layered inside that file: message table → display primitives → row components → one shared file-group renderer → per-screen components.
 
 Run them with:
 
 ```sh
+npm run verify                     # all seven offline suites, in order, with a summary
 node verify/verify-host.mjs        # Host half, offline, no DSH needed
 node verify/verify-client.cjs      # Browser half, offline
 node verify/verify-render.mjs      # Mounts the real dialog and panel and asserts what renders
 node verify/verify-routes-120.mjs  # Route level: files-only delete, produced outside the workspace, attachment copies, referenced-file refusal, workspace restore, batch restore
 node verify/verify-runtime.mjs     # Crash regression: an older Host payload cannot wedge the dialog
 node verify/verify-scan.mjs        # Fixture regression built from real conversation events
+node verify/verify-structure.mjs   # Module layout, no import cycles, the internals contract, one bundle
 node verify/verify-served.mjs      # Live; reads DSH_WEB_URL, SKIPs without one
 ```
 
